@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,15 +31,12 @@ import (
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
-	clientgotesting "k8s.io/client-go/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -57,23 +55,6 @@ const (
 	testIPAMKey   = "TEST_IPAM"
 	testEgressKey = "TEST_EGRESS"
 )
-
-type readerServiceCIDRSource struct{ reader client.Reader }
-
-func (s readerServiceCIDRSource) Discover(ctx context.Context) ([]string, error) {
-	var list networkingv1.ServiceCIDRList
-	if err := s.reader.List(ctx, &list); err != nil {
-		return nil, err
-	}
-	var cidrs []string
-	for _, item := range list.Items {
-		cidrs = append(cidrs, item.Spec.CIDRs...)
-	}
-	if len(cidrs) == 0 {
-		return nil, errors.New("no ServiceCIDR objects found")
-	}
-	return cidrs, nil
-}
 
 type mockNodeIPAM struct {
 	nAllocate    int
@@ -261,6 +242,10 @@ var _ = Describe("Coild server", func() {
 		})
 		metricPort--
 		Expect(err).ToNot(HaveOccurred())
+		if testEgress {
+			_, err := mgr.GetCache().GetInformer(ctx, &networkingv1.ServiceCIDR{})
+			Expect(err).ToNot(HaveOccurred())
+		}
 
 		l, err := net.Listen("unix", coildSocket)
 		if err != nil {
@@ -287,7 +272,7 @@ var _ = Describe("Coild server", func() {
 			AddressBlockGCInterval: 10 * time.Second,
 		}
 
-		serv := NewCoildServer(l, mgr, nodeIPAM, podNet, natsetup, cfg, logger, mockAlias, "test-node", nil, readerServiceCIDRSource{mgr.GetAPIReader()})
+		serv := NewCoildServer(l, mgr, nodeIPAM, podNet, natsetup, cfg, logger, mockAlias, "test-node", nil)
 		err = mgr.Add(serv)
 		Expect(err).ToNot(HaveOccurred())
 
@@ -675,7 +660,7 @@ var _ = Describe("shutdown route cleanup", func() {
 			ClearRoutesOnShutdown:  clearRoutes,
 		}
 
-		serv := NewCoildServer(l, mgr, nodeIPAM, &mockPodNetwork{}, &mockNATSetup{}, servCfg, logger, mockAlias, nodeName, nil, nil)
+		serv := NewCoildServer(l, mgr, nodeIPAM, &mockPodNetwork{}, &mockNATSetup{}, servCfg, logger, mockAlias, nodeName, nil)
 		err = mgr.Add(serv)
 		Expect(err).ToNot(HaveOccurred())
 
@@ -800,7 +785,7 @@ func TestGetHookValidatesOnlyServiceCIDRsForActiveFamily(t *testing.T) {
 			destinations:  []string{"0.0.0.0/0"},
 			clusterIPs:    []string{"10.96.0.10"},
 			wantDiscovery: true,
-			wantErrCIDR:   "no ServiceCIDR objects found",
+			wantErrCIDR:   netfilter.ErrNoServiceCIDRs.Error(),
 		},
 		{
 			name:          "multiple gateways select IPv4 once",
@@ -937,12 +922,11 @@ func TestGetHookValidatesOnlyServiceCIDRsForActiveFamily(t *testing.T) {
 					},
 				}).Build()
 			server := &coildServer{
-				client:            k8sClient,
-				cfg:               &config.Config{},
-				natSetup:          natSetup,
-				logger:            uberzap.NewNop(),
-				clusterNetworks:   networks,
-				serviceCIDRSource: readerServiceCIDRSource{k8sClient},
+				client:          k8sClient,
+				cfg:             &config.Config{},
+				natSetup:        natSetup,
+				logger:          uberzap.NewNop(),
+				clusterNetworks: networks,
 			}
 			pod := &corev1.Pod{}
 			pod.Namespace = "default"
@@ -977,6 +961,9 @@ func TestGetHookValidatesOnlyServiceCIDRsForActiveFamily(t *testing.T) {
 			if !ok {
 				t.Fatalf("getHook() error is not a gRPC status: %v", err)
 			}
+			if st.Code() != codes.Internal {
+				t.Fatalf("getHook() status code = %s, want Internal", st.Code())
+			}
 			for _, detail := range st.Details() {
 				if cniErr, ok := detail.(*cnirpc.CNIError); ok && strings.Contains(cniErr.Details, tt.wantErrCIDR) {
 					return
@@ -987,80 +974,64 @@ func TestGetHookValidatesOnlyServiceCIDRsForActiveFamily(t *testing.T) {
 	}
 }
 
-func TestCNIStartsWhileServiceCIDRListIsForbidden(t *testing.T) {
-	var listAttempts atomic.Int32
-	kubeClient := k8sfake.NewSimpleClientset()
-	kubeClient.PrependReactor("list", "servicecidrs", func(clientgotesting.Action) (bool, runtime.Object, error) {
-		listAttempts.Add(1)
-		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "networking.k8s.io", Resource: "servicecidrs"}, "", errors.New("denied"))
-	})
-	source := netfilter.NewServiceCIDRInformerSource(kubeClient)
+type startupListener struct {
+	net.Listener
+	accepting chan struct{}
+	once      sync.Once
+}
 
-	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, coilv2.AddToScheme, networkingv1.AddToScheme} {
-		if err := add(scheme); err != nil {
-			t.Fatalf("add API scheme: %v", err)
-		}
-	}
-	pod := &corev1.Pod{
-		Namespace: "default",
-		Name:      "client",
-		UID:       "pod-uid",
-	}
-	egress := &coilv2.Egress{
-		Namespace: "default",
-		Name:      "egress",
-		Spec:      coilv2.EgressSpec{Destinations: []string{"0.0.0.0/0"}},
-	}
-	svc := &corev1.Service{
-		Namespace: "default",
-		Name:      "egress",
-		Spec: corev1.ServiceSpec{
-			ClusterIP:  "10.0.0.10",
-			ClusterIPs: []string{"10.0.0.10"},
-		},
-	}
-	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod, egress, svc).Build()
+func (l *startupListener) Accept() (net.Conn, error) {
+	l.once.Do(func() { close(l.accepting) })
+	return l.Listener.Accept()
+}
 
+type startupCache struct {
+	informertest.FakeInformers
+	waiting, synced chan struct{}
+	once            sync.Once
+}
+
+func (c *startupCache) Start(ctx context.Context) error {
+	<-ctx.Done()
+	return nil
+}
+
+func (c *startupCache) WaitForCacheSync(ctx context.Context) bool {
+	c.once.Do(func() { close(c.waiting) })
+	select {
+	case <-c.synced:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func TestCNIWaitsForServiceCIDRCacheSync(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	controlledCache := &startupCache{waiting: make(chan struct{}), synced: make(chan struct{})}
 	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"}, ctrl.Options{
-		Scheme: scheme,
-		MapperProvider: func(*rest.Config, *http.Client) (meta.RESTMapper, error) {
-			return meta.NewDefaultRESTMapper([]schema.GroupVersion{}), nil
+		NewCache: func(_ *rest.Config, opts cache.Options) (cache.Cache, error) {
+			controlledCache.Scheme = opts.Scheme
+			return controlledCache, nil
 		},
-		Metrics:                metricsserver.Options{BindAddress: "0"},
-		HealthProbeBindAddress: "0",
-		LeaderElection:         false,
+		Metrics: metricsserver.Options{BindAddress: "0"}, HealthProbeBindAddress: "0",
 	})
-	if err != nil {
-		t.Fatalf("create manager: %v", err)
-	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
-	cfg := &config.Config{EnableEgress: true}
-	podNet := &mockPodNetwork{}
-	serverRunnable := &coildServer{
-		listener:          listener,
-		apiReader:         reader,
-		client:            reader,
-		podNet:            podNet,
-		natSetup:          &mockNATSetup{},
-		logger:            uberzap.NewNop(),
-		cfg:               cfg,
-		aliasFunc:         mockAlias,
-		serviceCIDRSource: source,
+	if _, err := mgr.GetCache().GetInformer(ctx, &networkingv1.ServiceCIDR{}); err != nil {
+		t.Fatal(err)
 	}
-	if err := mgr.Add(source); err != nil {
-		t.Fatalf("add ServiceCIDR informer to manager: %v", err)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := mgr.Add(serverRunnable); err != nil {
-		t.Fatalf("add CNI server to manager: %v", err)
+	defer l.Close()
+	listener := &startupListener{Listener: l, accepting: make(chan struct{})}
+	if err := mgr.Add(NewCoildServer(listener, mgr, nil, nil, nil, &config.Config{EnableEgress: true}, uberzap.NewNop(), nil, "worker", nil)); err != nil {
+		t.Fatal(err)
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	managerDone := make(chan error, 1)
 	go func() { managerDone <- mgr.Start(ctx) }()
 	defer func() {
@@ -1075,59 +1046,20 @@ func TestCNIStartsWhileServiceCIDRListIsForbidden(t *testing.T) {
 		}
 	}()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for listAttempts.Load() == 0 && time.Now().Before(deadline) {
-		select {
-		case err := <-managerDone:
-			t.Fatalf("manager exited before forbidden ServiceCIDR list was observed: %v", err)
-		default:
-		}
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-controlledCache.waiting:
+	case <-ctx.Done():
+		t.Fatal("manager did not wait for cache synchronization")
 	}
-	if listAttempts.Load() == 0 {
-		t.Fatal("ServiceCIDR informer did not issue its forbidden initial list")
+	select {
+	case <-listener.accepting:
+		t.Fatal("CNI server started before the ServiceCIDR cache synchronized")
+	case <-time.After(100 * time.Millisecond):
 	}
-
-	dialCtx, dialCancel := context.WithTimeout(ctx, 3*time.Second)
-	defer dialCancel()
-	c, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("unable to create grpc client: %v", err)
+	close(controlledCache.synced)
+	select {
+	case <-listener.accepting:
+	case <-ctx.Done():
+		t.Fatal("CNI server did not start after cache synchronization")
 	}
-	defer c.Close()
-
-	cni := cnirpc.NewCNIClient(c)
-	args := &cnirpc.CNIArgs{
-		Args:        map[string]string{constants.PodNameKey: "client", constants.PodNamespaceKey: "default"},
-		ContainerId: "sandbox",
-		Ifname:      "eth0",
-		// Egress validation only covers families the pod has an address for.
-		Ips:        []string{"10.1.2.3"},
-		Interfaces: map[string]bool{"eth0": false},
-	}
-	if _, err := cni.Add(dialCtx, args); err != nil {
-		t.Fatalf("CNI Add without egress annotation should succeed while discovery is unavailable: %v", err)
-	}
-
-	pod.Annotations = map[string]string{constants.AnnEgressPrefix + "default": "egress"}
-	if err := reader.Update(ctx, pod); err != nil {
-		t.Fatalf("add egress annotation to pod: %v", err)
-	}
-	_, err = cni.Add(dialCtx, args)
-	if err == nil {
-		t.Fatal("CNI Add with egress annotation succeeded despite unavailable ServiceCIDR discovery")
-	}
-	st, ok := status.FromError(err)
-	if !ok {
-		t.Fatalf("CNI Add error is not a gRPC status: %v", err)
-	}
-	if st.Code() != codes.Internal {
-		t.Fatalf("CNI Add status code = %s, want Internal", st.Code())
-	}
-	for _, detail := range st.Details() {
-		if cniErr, ok := detail.(*cnirpc.CNIError); ok && strings.Contains(cniErr.Details, "egress validation failed for cluster networks") {
-			return
-		}
-	}
-	t.Fatalf("CNI Add error details do not identify egress validation failure: %v", st.Details())
 }

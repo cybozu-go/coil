@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"strings"
-	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -24,16 +23,13 @@ import (
 
 type EgressWatcher struct {
 	client.Client
-	NodeName          string
-	PodNet            nodenet.PodNetwork
-	EgressPort        int
-	Backend           string
-	OriginatingOnly   bool
-	ClusterNetworks   *netfilter.ClusterNetworks
-	ServiceCIDRSource netfilter.ServiceCIDRSource
+	NodeName        string
+	PodNet          nodenet.PodNetwork
+	EgressPort      int
+	Backend         string
+	OriginatingOnly bool
+	ClusterNetworks *netfilter.ClusterNetworks
 }
-
-const defaultRequeueTime = 5 * time.Second
 
 // +kubebuilder:rbac:groups=coil.cybozu.com,resources=egresses,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
@@ -122,9 +118,6 @@ func handleClientError(logger *logr.Logger, pod *corev1.Pod, err error) (ctrl.Re
 		// Transient race with concurrent Pod setup/teardown; retry with backoff.
 		logger.Info("transient netns lookup race; requeueing", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "error", err.Error())
 		return ctrl.Result{}, err
-	case errors.Is(err, netfilter.ErrServiceCIDRNotReady):
-		logger.Info("service CIDR discovery not ready; requeueing", "error", err.Error())
-		return ctrl.Result{RequeueAfter: defaultRequeueTime}, nil
 	default:
 		logger.Error(err, "failed to reconcile Egress client pod")
 		return ctrl.Result{}, err
@@ -181,7 +174,7 @@ func (r *EgressWatcher) reconcileEgressClient(ctx context.Context, eg *coilv2.Eg
 	// Only validate families the pod actually has an address for.
 	// Outside PodNet.Update: no pod network lock or namespace entered.
 	if families := netfilter.GatewayFamilies(activeGateways, ipv4, ipv6); len(families) > 0 {
-		if err := netfilter.ValidateEgressClusterNetworks(ctx, r.ServiceCIDRSource, r.ClusterNetworks, families); err != nil {
+		if err := netfilter.ValidateEgressClusterNetworks(ctx, r.Client, r.ClusterNetworks, families); err != nil {
 			return fmt.Errorf("cluster networks validation failed: %w", err)
 		}
 	}

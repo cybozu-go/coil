@@ -3,26 +3,17 @@ package netfilter
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"reflect"
 	"sort"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	kubernetesfake "k8s.io/client-go/kubernetes/fake"
-	listersnetworkingv1 "k8s.io/client-go/listers/networking/v1"
-	clientgotesting "k8s.io/client-go/testing"
-	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -126,32 +117,6 @@ type serviceCIDRReader struct {
 	list func(context.Context, client.ObjectList) error
 }
 
-// readerServiceCIDRSource adapts controller-runtime fixtures for validator
-// tests. Discovery behavior itself is exercised against the production
-// informer source below.
-type readerServiceCIDRSource struct{ reader client.Reader }
-
-func (s readerServiceCIDRSource) Discover(ctx context.Context) ([]string, error) {
-	var list networkingv1.ServiceCIDRList
-	if err := s.reader.List(ctx, &list); err != nil {
-		return nil, fmt.Errorf("list ServiceCIDRs: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(list.Items) == 0 {
-		return nil, errors.New("no ServiceCIDR objects found")
-	}
-	var cidrs []string
-	for _, item := range list.Items {
-		if len(item.Spec.CIDRs) == 0 {
-			return nil, fmt.Errorf("ServiceCIDR %q has no CIDRs", item.Name)
-		}
-		cidrs = append(cidrs, item.Spec.CIDRs...)
-	}
-	return cidrs, nil
-}
-
 func (r serviceCIDRReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
 	if r.list != nil {
 		return r.list(ctx, list)
@@ -168,187 +133,49 @@ func serviceCIDRScheme(t *testing.T) *runtime.Scheme {
 	return s
 }
 
-func startedServiceCIDRInformerSource(t *testing.T, objects ...runtime.Object) *ServiceCIDRInformerSource {
-	t.Helper()
-	kubeClient := kubernetesfake.NewSimpleClientset(objects...)
-	source := NewServiceCIDRInformerSource(kubeClient)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	done := make(chan struct{})
-	t.Cleanup(func() {
-		cancel()
-		<-done
-	})
-	go func() {
-		defer close(done)
-		_ = source.Start(ctx)
-	}()
-	if !cache.WaitForCacheSync(ctx.Done(), source.informer.HasSynced) {
-		t.Fatal("ServiceCIDR informer did not synchronize")
-	}
-	return source
-}
-
-func TestDiscoverServiceCIDRs(t *testing.T) {
-	objects := []runtime.Object{
+func TestListServiceCIDRs(t *testing.T) {
+	objects := []client.Object{
 		&networkingv1.ServiceCIDR{Name: "second", Spec: networkingv1.ServiceCIDRSpec{CIDRs: []string{"10.97.0.0/16", "fd00:5678::/108"}}},
 		&networkingv1.ServiceCIDR{Name: "first", Spec: networkingv1.ServiceCIDRSpec{CIDRs: []string{"10.96.0.0/16"}}},
 	}
-	source := startedServiceCIDRInformerSource(t, objects...)
-	got, err := source.Discover(context.Background())
+	reader := fake.NewClientBuilder().WithScheme(serviceCIDRScheme(t)).WithObjects(objects...).Build()
+	got, err := ListServiceCIDRs(context.Background(), reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	sort.Strings(got)
 	want := []string{"10.96.0.0/16", "10.97.0.0/16", "fd00:5678::/108"}
-	sort.Strings(want)
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("Discover() = %v, want %v", got, want)
+		t.Fatalf("ListServiceCIDRs() = %v, want %v", got, want)
 	}
 }
 
-func TestDiscoverServiceCIDRsRejectsEmptyResults(t *testing.T) {
+func TestListServiceCIDRsRejectsEmptyResults(t *testing.T) {
 	t.Run("empty list", func(t *testing.T) {
-		source := startedServiceCIDRInformerSource(t)
-		if _, err := source.Discover(context.Background()); err == nil {
-			t.Fatal("expected error for empty ServiceCIDR list")
+		reader := fake.NewClientBuilder().WithScheme(serviceCIDRScheme(t)).Build()
+		if _, err := ListServiceCIDRs(context.Background(), reader); !errors.Is(err, ErrNoServiceCIDRs) {
+			t.Fatalf("ListServiceCIDRs() error = %v, want ErrNoServiceCIDRs", err)
 		}
 	})
 
 	t.Run("empty object CIDRs", func(t *testing.T) {
-		source := startedServiceCIDRInformerSource(t, &networkingv1.ServiceCIDR{Name: "empty"})
-		if _, err := source.Discover(context.Background()); err == nil || !strings.Contains(err.Error(), "empty") {
-			t.Fatalf("expected error naming empty ServiceCIDR, got %v", err)
+		reader := fake.NewClientBuilder().WithScheme(serviceCIDRScheme(t)).WithObjects(
+			&networkingv1.ServiceCIDR{Name: "empty"},
+		).Build()
+		if _, err := ListServiceCIDRs(context.Background(), reader); err == nil || !strings.Contains(err.Error(), "empty") || !strings.Contains(err.Error(), "no CIDRs") {
+			t.Fatalf("expected error naming ServiceCIDR without CIDRs, got %v", err)
 		}
 	})
 }
 
-func TestDiscoverServiceCIDRsContext(t *testing.T) {
-	source := startedServiceCIDRInformerSource(t, &networkingv1.ServiceCIDR{
-		Name: "ok",
-		Spec: networkingv1.ServiceCIDRSpec{CIDRs: []string{"10.96.0.0/16"}},
-	})
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := source.Discover(ctx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got %v", err)
-	}
-}
-
-type countingServiceCIDRLister struct {
-	calls int
-	err   error
-}
-
-func (l *countingServiceCIDRLister) List(labels.Selector) ([]*networkingv1.ServiceCIDR, error) {
-	l.calls++
-	return nil, l.err
-}
-
-func (l *countingServiceCIDRLister) Get(string) (*networkingv1.ServiceCIDR, error) {
-	panic("unexpected Get")
-}
-
-var _ listersnetworkingv1.ServiceCIDRLister = (*countingServiceCIDRLister)(nil)
-
-func TestDiscoverServiceCIDRsBeforeSyncReturnsPromptlyWithoutListing(t *testing.T) {
-	source := NewServiceCIDRInformerSource(kubernetesfake.NewSimpleClientset())
-	lister := &countingServiceCIDRLister{}
-	source.lister = lister
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	started := time.Now()
-	_, err := source.Discover(ctx)
-	if !errors.Is(err, ErrServiceCIDRNotReady) {
-		t.Fatalf("Discover() error = %v, want ErrServiceCIDRNotReady", err)
-	}
-	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("Discover() took %s before sync, want prompt return", elapsed)
-	}
-	if lister.calls != 0 {
-		t.Fatalf("lister List called %d times before sync, want 0", lister.calls)
-	}
-}
-
-func TestServiceCIDRInformerRecoversAfterForbiddenAndReflectsUpdates(t *testing.T) {
-	service := &networkingv1.ServiceCIDR{
-		Name: "services",
-		Spec: networkingv1.ServiceCIDRSpec{CIDRs: []string{"10.96.0.0/16"}},
-	}
-	var allowList atomic.Bool
-	var listAttempts atomic.Int32
-	kubeClient := kubernetesfake.NewSimpleClientset(service)
-	kubeClient.PrependReactor("list", "servicecidrs", func(clientgotesting.Action) (bool, runtime.Object, error) {
-		listAttempts.Add(1)
-		if !allowList.Load() {
-			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "networking.k8s.io", Resource: "servicecidrs"}, "", errors.New("denied"))
-		}
-		return false, nil, nil
-	})
-	source := NewServiceCIDRInformerSource(kubeClient)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = source.Start(ctx)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Error("ServiceCIDR informer did not stop after cancellation")
-		}
-	})
-
-	deadline := time.Now().Add(3 * time.Second)
-	for listAttempts.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if listAttempts.Load() == 0 {
-		t.Fatal("ServiceCIDR informer did not issue its initial list")
-	}
-	networks, err := ParseClusterNetworks([]string{"10.96.0.0/16"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = ValidateEgressClusterNetworks(ctx, source, networks, []corev1.IPFamily{corev1.IPv4Protocol})
-	if !errors.Is(err, ErrServiceCIDRNotReady) {
-		t.Fatalf("validation error = %v, want wrapped ErrServiceCIDRNotReady", err)
-	}
-
-	allowList.Store(true)
-	syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer syncCancel()
-	if !cache.WaitForCacheSync(syncCtx.Done(), source.informer.HasSynced) {
-		t.Fatal("informer did not synchronize after forbidden responses stopped")
-	}
-	if err := ValidateEgressClusterNetworks(ctx, source, networks, []corev1.IPFamily{corev1.IPv4Protocol}); err != nil {
-		t.Fatalf("validation did not recover after informer sync: %v", err)
-	}
-
-	updated := service.DeepCopy()
-	updated.Spec.CIDRs = []string{"10.97.0.0/16"}
-	if _, err := kubeClient.NetworkingV1().ServiceCIDRs().Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
-		t.Fatalf("update ServiceCIDR: %v", err)
-	}
-	deadline = time.Now().Add(5 * time.Second)
-	for {
-		err = ValidateEgressClusterNetworks(ctx, source, networks, []corev1.IPFamily{corev1.IPv4Protocol})
-		if err != nil && strings.Contains(err.Error(), "10.97.0.0/16") {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("validation did not observe updated ServiceCIDR; last error = %v", err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("ServiceCIDR informer did not stop after cancellation")
+func TestListServiceCIDRsPreservesListError(t *testing.T) {
+	cause := apierrors.NewForbidden(schema.GroupResource{Group: "networking.k8s.io", Resource: "servicecidrs"}, "", errors.New("denied"))
+	reader := serviceCIDRReader{list: func(context.Context, client.ObjectList) error {
+		return cause
+	}}
+	_, err := ListServiceCIDRs(context.Background(), reader)
+	if !errors.Is(err, cause) || !apierrors.IsForbidden(err) {
+		t.Fatalf("expected wrapped forbidden list error, got %v", err)
 	}
 }
 
@@ -450,7 +277,7 @@ func TestValidateEgressClusterNetworksHelper(t *testing.T) {
 				t.Fatalf("ParseClusterNetworks() error = %v", err)
 			}
 			reader := fake.NewClientBuilder().WithScheme(serviceCIDRScheme(t)).WithObjects(tt.objects...).Build()
-			err = ValidateEgressClusterNetworks(context.Background(), readerServiceCIDRSource{reader}, networks, []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol})
+			err = ValidateEgressClusterNetworks(context.Background(), reader, networks, []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol})
 			if len(tt.wantErr) == 0 {
 				if err != nil {
 					t.Fatalf("ValidateEgressClusterNetworks() error = %v", err)
@@ -475,8 +302,8 @@ func TestValidateEgressClusterNetworksHelper(t *testing.T) {
 
 	t.Run("empty list fails", func(t *testing.T) {
 		reader := fake.NewClientBuilder().WithScheme(serviceCIDRScheme(t)).Build()
-		err := ValidateEgressClusterNetworks(context.Background(), readerServiceCIDRSource{reader}, nil, []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol})
-		if err == nil || !strings.Contains(err.Error(), "no ServiceCIDR objects found") {
+		err := ValidateEgressClusterNetworks(context.Background(), reader, nil, []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol})
+		if !errors.Is(err, ErrNoServiceCIDRs) {
 			t.Fatalf("expected empty-list error, got %v", err)
 		}
 	})
@@ -516,7 +343,7 @@ func TestValidateEgressClusterNetworksHelper(t *testing.T) {
 				cancel()
 			}
 			defer cancel()
-			err := ValidateEgressClusterNetworks(ctx, readerServiceCIDRSource{reader}, nil, []corev1.IPFamily{corev1.IPv4Protocol})
+			err := ValidateEgressClusterNetworks(ctx, reader, nil, []corev1.IPFamily{corev1.IPv4Protocol})
 			if err == nil || !strings.Contains(err.Error(), "egress validation") || !errors.Is(err, tc.cause) {
 				t.Fatalf("expected wrapped cause %v, got %v", tc.cause, err)
 			}
@@ -546,17 +373,17 @@ func TestValidateEgressClusterNetworksReadsUpdatedCIDRs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateEgressClusterNetworks(ctx, readerServiceCIDRSource{reader}, networks, []corev1.IPFamily{corev1.IPv4Protocol}); err != nil {
+	if err := ValidateEgressClusterNetworks(ctx, reader, networks, []corev1.IPFamily{corev1.IPv4Protocol}); err != nil {
 		t.Fatalf("initial validation: %v", err)
 	}
 	service.Spec.CIDRs = []string{"10.96.0.0/16", "2001:db8::/64"}
 	if err := cached.Update(ctx, service); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateEgressClusterNetworks(ctx, readerServiceCIDRSource{reader}, networks, []corev1.IPFamily{corev1.IPv4Protocol}); err != nil {
+	if err := ValidateEgressClusterNetworks(ctx, reader, networks, []corev1.IPFamily{corev1.IPv4Protocol}); err != nil {
 		t.Fatalf("validation after unrelated family update: %v", err)
 	}
-	if err := ValidateEgressClusterNetworks(ctx, readerServiceCIDRSource{reader}, networks, []corev1.IPFamily{corev1.IPv6Protocol}); err == nil || !strings.Contains(err.Error(), "2001:db8::/64") {
+	if err := ValidateEgressClusterNetworks(ctx, reader, networks, []corev1.IPFamily{corev1.IPv6Protocol}); err == nil || !strings.Contains(err.Error(), "2001:db8::/64") {
 		t.Fatalf("expected uncovered IPv6 with changed selection, got %v", err)
 	}
 
@@ -564,7 +391,7 @@ func TestValidateEgressClusterNetworksReadsUpdatedCIDRs(t *testing.T) {
 	if err := cached.Update(ctx, service); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateEgressClusterNetworks(ctx, readerServiceCIDRSource{reader}, networks, []corev1.IPFamily{corev1.IPv4Protocol}); err == nil || !strings.Contains(err.Error(), "10.97.0.0/16") {
+	if err := ValidateEgressClusterNetworks(ctx, reader, networks, []corev1.IPFamily{corev1.IPv4Protocol}); err == nil || !strings.Contains(err.Error(), "10.97.0.0/16") {
 		t.Fatalf("expected updated uncovered ServiceCIDR error, got %v", err)
 	}
 
@@ -572,7 +399,7 @@ func TestValidateEgressClusterNetworksReadsUpdatedCIDRs(t *testing.T) {
 	if err := cached.Update(ctx, service); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateEgressClusterNetworks(ctx, readerServiceCIDRSource{reader}, networks, []corev1.IPFamily{corev1.IPv4Protocol}); err != nil {
+	if err := ValidateEgressClusterNetworks(ctx, reader, networks, []corev1.IPFamily{corev1.IPv4Protocol}); err != nil {
 		t.Fatalf("validation after restoring covered CIDR: %v", err)
 	}
 	if calls != 5 {
@@ -616,7 +443,7 @@ func TestServiceCIDRCoverageSelectedFamilies(t *testing.T) {
 				list.(*networkingv1.ServiceCIDRList).Items = []networkingv1.ServiceCIDR{{Spec: networkingv1.ServiceCIDRSpec{CIDRs: tt.cidrs}}}
 				return nil
 			}}
-			err = ValidateEgressClusterNetworks(context.Background(), readerServiceCIDRSource{reader}, nil, tt.families)
+			err = ValidateEgressClusterNetworks(context.Background(), reader, nil, tt.families)
 			if tt.wantErr == "" {
 				if err != nil {
 					t.Fatalf("egress validation: %v", err)

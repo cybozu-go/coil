@@ -9,11 +9,13 @@ import (
 	"time"
 
 	"github.com/go-logr/zapr"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	kubernetes "k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -87,17 +89,10 @@ func subMain() error {
 	}
 
 	ctx := context.Background()
-	var serviceCIDRSource netfilter.ServiceCIDRSource
 	if cfg.EnableEgress {
-		kubeClient, err := kubernetes.NewForConfig(mgr.GetConfig())
-		if err != nil {
-			return fmt.Errorf("create Kubernetes client for ServiceCIDR discovery: %w", err)
+		if err := setupServiceCIDRCache(ctx, mgr.GetAPIReader(), mgr.GetCache()); err != nil {
+			return err
 		}
-		src := netfilter.NewServiceCIDRInformerSource(kubeClient)
-		if err := mgr.Add(src); err != nil {
-			return fmt.Errorf("add ServiceCIDR discovery source: %w", err)
-		}
-		serviceCIDRSource = src
 	}
 
 	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
@@ -162,21 +157,20 @@ func subMain() error {
 		return err
 	}
 	server := runners.NewCoildServer(l, mgr, nodeIPAM, podNet, runners.NewNATSetup(cfg.EgressPort, clusterNetworks),
-		cfg, grpcLogger, runners.ProcessLinkAlias, nodeName, clusterNetworks, serviceCIDRSource)
+		cfg, grpcLogger, runners.ProcessLinkAlias, nodeName, clusterNetworks)
 	if err := mgr.Add(server); err != nil {
 		return err
 	}
 
 	if cfg.EnableEgress {
 		egressWatcher := &controllers.EgressWatcher{
-			Client:            mgr.GetClient(),
-			NodeName:          nodeName,
-			PodNet:            podNet,
-			EgressPort:        cfg.EgressPort,
-			Backend:           cfg.Backend,
-			OriginatingOnly:   cfg.OriginatingOnly,
-			ClusterNetworks:   clusterNetworks,
-			ServiceCIDRSource: serviceCIDRSource,
+			Client:          mgr.GetClient(),
+			NodeName:        nodeName,
+			PodNet:          podNet,
+			EgressPort:      cfg.EgressPort,
+			Backend:         cfg.Backend,
+			OriginatingOnly: cfg.OriginatingOnly,
+			ClusterNetworks: clusterNetworks,
 		}
 		if err := egressWatcher.SetupWithManager(mgr); err != nil {
 			return err
@@ -194,5 +188,17 @@ func subMain() error {
 		return err
 	}
 
+	return nil
+}
+
+// setupServiceCIDRCache checks access and registers the informer before the manager starts.
+func setupServiceCIDRCache(ctx context.Context, reader client.Reader, informerCache cache.Cache) error {
+	var l networkingv1.ServiceCIDRList
+	if err := reader.List(ctx, &l); err != nil {
+		return fmt.Errorf("failed to list ServiceCIDRs; check list/watch permissions on servicecidrs: %w", err)
+	}
+	if _, err := informerCache.GetInformer(ctx, &networkingv1.ServiceCIDR{}); err != nil {
+		return err
+	}
 	return nil
 }

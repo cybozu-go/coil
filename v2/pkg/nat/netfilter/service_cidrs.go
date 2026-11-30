@@ -8,11 +8,8 @@ import (
 	"net/netip"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/labels"
-	informersv1 "k8s.io/client-go/informers/networking/v1"
-	"k8s.io/client-go/kubernetes"
-	listersnetworkingv1 "k8s.io/client-go/listers/networking/v1"
-	"k8s.io/client-go/tools/cache"
+	networkingv1 "k8s.io/api/networking/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // ValidateServiceCIDRs checks that the effective cluster networks cover every
@@ -71,14 +68,11 @@ func (cn *ClusterNetworks) ValidateServiceCIDRs(cidrs []string, families []corev
 // ValidateEgressClusterNetworks checks that the ServiceCIDRs in the selected
 // families are covered by the configured cluster networks before configuring
 // Egress NAT. An empty selection needs no validation; nil networks uses defaults.
-func ValidateEgressClusterNetworks(ctx context.Context, source ServiceCIDRSource, networks *ClusterNetworks, families []corev1.IPFamily) error {
+func ValidateEgressClusterNetworks(ctx context.Context, reader client.Reader, networks *ClusterNetworks, families []corev1.IPFamily) error {
 	if len(families) == 0 {
 		return nil
 	}
-	if source == nil {
-		return errors.New("egress validation: ServiceCIDR source is not configured")
-	}
-	cidrs, err := source.Discover(ctx)
+	cidrs, err := ListServiceCIDRs(ctx, reader)
 	if err != nil {
 		return fmt.Errorf("egress validation: discover ServiceCIDRs: %w", err)
 	}
@@ -192,82 +186,28 @@ func splitPrefix(p netip.Prefix) (netip.Prefix, netip.Prefix) {
 	return left, netip.PrefixFrom(addr, childBits)
 }
 
-var (
-	// ErrServiceCIDRNotReady is returned by Discover before the ServiceCIDR
-	// informer has completed its initial synchronization.
-	ErrServiceCIDRNotReady = errors.New("ServiceCIDR informer has not synchronized (check that the networking.k8s.io/v1 ServiceCIDR API is served and RBAC allows list/watch on servicecidrs; see coild logs)")
-	// ErrNoServiceCIDRs is returned by Discover if no service CIDRs were found in the cluster
-	ErrNoServiceCIDRs = errors.New("no ServiceCIDR objects are available")
-)
+// ErrNoServiceCIDRs is returned by ListServiceCIDRs if no ServiceCIDR objects
+// were found in the cluster.
+var ErrNoServiceCIDRs = errors.New("no ServiceCIDR objects are available")
 
-// ServiceCIDRSource provides the Service CIDRs used for egress validation.
-// Discover returns promptly with an error before the source's initial data
-// is synchronized; it must not wait for synchronization. Once synchronized,
-// it returns all CIDRs from all ServiceCIDR objects and reports errors for an
-// empty ServiceCIDR set, an object without CIDRs, or a discovery failure.
-// Discover should honor context cancellation.
-type ServiceCIDRSource interface {
-	Discover(ctx context.Context) ([]string, error)
-}
-
-// ServiceCIDRInformerSource discovers Service CIDRs using its own client-go
-// informer. It is deliberately independent of the controller-runtime manager's
-// cache, so it can read ServiceCIDRs without API resource discovery.
-type ServiceCIDRInformerSource struct {
-	informer cache.SharedIndexInformer
-	lister   listersnetworkingv1.ServiceCIDRLister
-}
-
-// NewServiceCIDRInformerSource creates an independent typed ServiceCIDR
-// informer and its lister. The informer is started by the manager through
-// Start; callers must not start it separately. Client-go's default error
-// handler logs list/watch failures.
-func NewServiceCIDRInformerSource(client kubernetes.Interface) *ServiceCIDRInformerSource {
-	informer := informersv1.NewServiceCIDRInformer(client, 0, cache.Indexers{})
-	return &ServiceCIDRInformerSource{
-		informer: informer,
-		lister:   listersnetworkingv1.NewServiceCIDRLister(informer.GetIndexer()),
+// ListServiceCIDRs returns the CIDRs of all ServiceCIDR objects visible to
+// reader. It returns ErrNoServiceCIDRs for an empty set and an error for an
+// object without CIDRs. Pass a cache-backed reader to avoid API server calls.
+func ListServiceCIDRs(ctx context.Context, reader client.Reader) ([]string, error) {
+	var list networkingv1.ServiceCIDRList
+	if err := reader.List(ctx, &list); err != nil {
+		return nil, fmt.Errorf("list ServiceCIDRs: %w", err)
 	}
-}
-
-// Start runs the informer until the manager cancels ctx. It intentionally does
-// not wait for initial synchronization: the manager can become ready while
-// Discover reports that the informer is not ready yet.
-func (s *ServiceCIDRInformerSource) Start(ctx context.Context) error {
-	s.informer.RunWithContext(ctx)
-	return nil
-}
-
-// NeedLeaderElection allows this read-only informer to run on every replica.
-func (s *ServiceCIDRInformerSource) NeedLeaderElection() bool { return false }
-
-// Discover returns a snapshot of all ServiceCIDR CIDRs currently in the
-// informer cache. It returns ErrServiceCIDRNotReady immediately before initial
-// synchronization and reports an error if the snapshot is invalid.
-func (s *ServiceCIDRInformerSource) Discover(ctx context.Context) ([]string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if !s.informer.HasSynced() {
-		return nil, ErrServiceCIDRNotReady
-	}
-
-	objects, err := s.lister.List(labels.Everything())
-	if err != nil {
-		return nil, fmt.Errorf("list ServiceCIDRs from informer cache: %w", err)
-	}
-
-	if len(objects) == 0 {
+	if len(list.Items) == 0 {
 		return nil, ErrNoServiceCIDRs
 	}
 
 	var cidrs []string
-	for _, object := range objects {
-		if len(object.Spec.CIDRs) == 0 {
-			return nil, fmt.Errorf("ServiceCIDR %q has no CIDRs", object.Name)
+	for _, item := range list.Items {
+		if len(item.Spec.CIDRs) == 0 {
+			return nil, fmt.Errorf("ServiceCIDR %q has no CIDRs", item.Name)
 		}
-		cidrs = append(cidrs, object.Spec.CIDRs...)
+		cidrs = append(cidrs, item.Spec.CIDRs...)
 	}
-
 	return cidrs, nil
 }

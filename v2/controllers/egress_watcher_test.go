@@ -20,7 +20,6 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	k8sfake "k8s.io/client-go/kubernetes/fake"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -33,23 +32,6 @@ import (
 	"github.com/cybozu-go/coil/v2/pkg/nat/netfilter"
 	"github.com/cybozu-go/coil/v2/pkg/nodenet"
 )
-
-type readerServiceCIDRSource struct{ reader client.Reader }
-
-func (s readerServiceCIDRSource) Discover(ctx context.Context) ([]string, error) {
-	var list networkingv1.ServiceCIDRList
-	if err := s.reader.List(ctx, &list); err != nil {
-		return nil, err
-	}
-	var cidrs []string
-	for _, item := range list.Items {
-		cidrs = append(cidrs, item.Spec.CIDRs...)
-	}
-	if len(cidrs) == 0 {
-		return nil, errors.New("no ServiceCIDR objects found")
-	}
-	return cidrs, nil
-}
 
 var _ = Describe("Egress watcher", func() {
 	ctx := context.Background()
@@ -104,14 +86,16 @@ var _ = Describe("Egress watcher", func() {
 		})
 		Expect(err).ToNot(HaveOccurred())
 
+		_, err = mgr.GetCache().GetInformer(ctx, &networkingv1.ServiceCIDR{})
+		Expect(err).ToNot(HaveOccurred())
+
 		Expect(indexing.SetupIndexForPodByNodeName(ctx, mgr)).ToNot(HaveOccurred())
 
 		watcher := EgressWatcher{
-			Client:            mgr.GetClient(),
-			NodeName:          "coil-worker",
-			PodNet:            podNetwork,
-			EgressPort:        5555,
-			ServiceCIDRSource: readerServiceCIDRSource{mgr.GetAPIReader()},
+			Client:     mgr.GetClient(),
+			NodeName:   "coil-worker",
+			PodNet:     podNetwork,
+			EgressPort: 5555,
 		}
 		err = watcher.SetupWithManager(mgr)
 		Expect(err).ToNot(HaveOccurred())
@@ -273,11 +257,11 @@ type familyValidationPodNet struct {
 	updates int
 }
 
-func TestEgressWatcherRequeuesUnsynchronizedDiscovery(t *testing.T) {
+func TestEgressWatcherRejectsEmptyServiceCIDRs(t *testing.T) {
 	for _, annotation := range []string{"egress", "other,egress"} {
 		t.Run(annotation, func(t *testing.T) {
 			scheme := runtime.NewScheme()
-			for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, coilv2.AddToScheme} {
+			for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, coilv2.AddToScheme, networkingv1.AddToScheme} {
 				if err := add(scheme); err != nil {
 					t.Fatal(err)
 				}
@@ -302,22 +286,19 @@ func TestEgressWatcherRequeuesUnsynchronizedDiscovery(t *testing.T) {
 				}).Build()
 			podNet := &familyValidationPodNet{}
 			watcher := &EgressWatcher{
-				Client:            k8sClient,
-				NodeName:          pod.Spec.NodeName,
-				PodNet:            podNet,
-				ServiceCIDRSource: netfilter.NewServiceCIDRInformerSource(k8sfake.NewSimpleClientset()),
+				Client:   k8sClient,
+				NodeName: pod.Spec.NodeName,
+				PodNet:   podNet,
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			defer cancel()
-			result, err := watcher.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(eg)})
-			if err != nil {
-				t.Fatalf("Reconcile() error = %v, want fixed requeue without an error", err)
+			result, err := watcher.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(eg)})
+			if !errors.Is(err, netfilter.ErrNoServiceCIDRs) {
+				t.Fatalf("Reconcile() error = %v, want ErrNoServiceCIDRs", err)
 			}
-			if result.RequeueAfter != 5*time.Second {
-				t.Fatalf("Reconcile() RequeueAfter = %v, want 5s", result.RequeueAfter)
+			if result != (ctrl.Result{}) {
+				t.Fatalf("Reconcile() result = %v, want empty result with an error", result)
 			}
 			if podNet.updates != 0 {
-				t.Fatalf("pod network updates = %d before discovery synchronized, want 0", podNet.updates)
+				t.Fatalf("pod network updates = %d after validation failed, want 0", podNet.updates)
 			}
 		})
 	}
@@ -420,7 +401,7 @@ func TestReconcileEgressClientValidatesOnlyServiceCIDRsForActiveFamily(t *testin
 			destinations:  []string{"0.0.0.0/0"},
 			clusterIPs:    []string{"10.96.0.10"},
 			wantDiscovery: true,
-			wantErrCIDR:   "no ServiceCIDR objects found",
+			wantErrCIDR:   netfilter.ErrNoServiceCIDRs.Error(),
 		},
 		{
 			name:          "multiple gateways select IPv4 once",
@@ -551,11 +532,10 @@ func TestReconcileEgressClientValidatesOnlyServiceCIDRsForActiveFamily(t *testin
 					},
 				}).Build()
 			watcher := &EgressWatcher{
-				Client:            k8sClient,
-				PodNet:            podNet,
-				EgressPort:        5555,
-				ClusterNetworks:   networks,
-				ServiceCIDRSource: readerServiceCIDRSource{k8sClient},
+				Client:          k8sClient,
+				PodNet:          podNet,
+				EgressPort:      5555,
+				ClusterNetworks: networks,
 			}
 			pod := &corev1.Pod{}
 			pod.Namespace, pod.Name = "default", "client"

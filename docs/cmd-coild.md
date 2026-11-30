@@ -72,12 +72,12 @@ for which the client Pod has an address. If they don't, NAT setup for the
 affected Pods fails and is retried until `--cluster-networks` is set to cover
 the missing CIDRs.
 
-`coild` needs `list` and `watch` permissions on `servicecidrs`, which the
-supplied ClusterRoles include, and the cluster must serve the
-`networking.k8s.io/v1` `ServiceCIDR` API. With egress enabled, `coild` starts an
-independent ServiceCIDR informer; its initial synchronization does not block
-the CNI server or ordinary Pod startup. If the initial ServiceCIDR listing
-fails, egress NAT setup remains unavailable until discovery succeeds.
+With egress enabled, the cluster must serve the `networking.k8s.io/v1`
+`ServiceCIDR` API, and `coild` needs `list` and `watch` permissions on
+`servicecidrs`. Providing these permissions is the operator's responsibility;
+the supplied ClusterRoles include them. `coild` lists ServiceCIDRs at startup
+and exits if the request fails. An empty list permits startup; configuring
+egress NAT requires ServiceCIDRs to be available.
 
 Each in-cluster network consumes one `ip rule` priority, so at most 100
 networks per IP family are supported.

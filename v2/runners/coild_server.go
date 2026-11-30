@@ -102,21 +102,20 @@ func (n natSetup) Hook(l []GWNets, backend string, log *zap.Logger) func(ipv4, i
 
 // NewCoildServer returns an implementation of cnirpc.CNIServer for coild.
 func NewCoildServer(l net.Listener, mgr manager.Manager, nodeIPAM ipam.NodeIPAM, podNet nodenet.PodNetwork, setup NATSetup, cfg *config.Config, logger *zap.Logger,
-	aliasFunc func(conf *nodenet.PodNetConf, ifName string) error, nodeName string, clusterNetworks *netfilter.ClusterNetworks, serviceCIDRSource netfilter.ServiceCIDRSource,
+	aliasFunc func(conf *nodenet.PodNetConf, ifName string) error, nodeName string, clusterNetworks *netfilter.ClusterNetworks,
 ) manager.Runnable {
 	return &coildServer{
-		listener:          l,
-		apiReader:         mgr.GetAPIReader(),
-		client:            mgr.GetClient(),
-		nodeIPAM:          nodeIPAM,
-		podNet:            podNet,
-		natSetup:          setup,
-		logger:            logger,
-		cfg:               cfg,
-		aliasFunc:         aliasFunc,
-		nodeName:          nodeName,
-		clusterNetworks:   clusterNetworks,
-		serviceCIDRSource: serviceCIDRSource,
+		listener:        l,
+		apiReader:       mgr.GetAPIReader(),
+		client:          mgr.GetClient(),
+		nodeIPAM:        nodeIPAM,
+		podNet:          podNet,
+		natSetup:        setup,
+		logger:          logger,
+		cfg:             cfg,
+		aliasFunc:       aliasFunc,
+		nodeName:        nodeName,
+		clusterNetworks: clusterNetworks,
 	}
 }
 
@@ -136,18 +135,17 @@ func init() {
 
 type coildServer struct {
 	cnirpc.UnimplementedCNIServer
-	listener          net.Listener
-	apiReader         client.Reader
-	client            client.Client
-	nodeIPAM          ipam.NodeIPAM
-	podNet            nodenet.PodNetwork
-	natSetup          NATSetup
-	logger            *zap.Logger
-	cfg               *config.Config
-	aliasFunc         func(conf *nodenet.PodNetConf, ifName string) error
-	nodeName          string
-	clusterNetworks   *netfilter.ClusterNetworks
-	serviceCIDRSource netfilter.ServiceCIDRSource
+	listener        net.Listener
+	apiReader       client.Reader
+	client          client.Client
+	nodeIPAM        ipam.NodeIPAM
+	podNet          nodenet.PodNetwork
+	natSetup        NATSetup
+	logger          *zap.Logger
+	cfg             *config.Config
+	aliasFunc       func(conf *nodenet.PodNetConf, ifName string) error
+	nodeName        string
+	clusterNetworks *netfilter.ClusterNetworks
 }
 
 var _ manager.LeaderElectionRunnable = &coildServer{}
@@ -522,7 +520,7 @@ func (s *coildServer) getHook(ctx context.Context, pod *corev1.Pod, ipv4, ipv6 n
 			gateways = append(gateways, gw.Gateway)
 		}
 		if families := netfilter.GatewayFamilies(gateways, ipv4, ipv6); len(families) > 0 {
-			if err := netfilter.ValidateEgressClusterNetworks(ctx, s.serviceCIDRSource, s.clusterNetworks, families); err != nil {
+			if err := netfilter.ValidateEgressClusterNetworks(ctx, s.client, s.clusterNetworks, families); err != nil {
 				return nil, newInternalError(err, "egress validation failed for cluster networks")
 			}
 		}

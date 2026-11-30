@@ -3,6 +3,7 @@
 package controllers
 
 import (
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"net"
@@ -91,9 +92,20 @@ func inNS(t *testing.T, netNS ns.NetNS, fn func() error) {
 	}
 }
 
+// fouName returns the name of the Foo-over-UDP tunnel link for the given address.
+func fouName(addr net.IP) string {
+	if v4 := addr.To4(); v4 != nil {
+		return fmt.Sprintf("%s%x", fou.FoU4LinkPrefix, []byte(v4))
+	}
+
+	hash := sha1.Sum([]byte(addr))
+	return fmt.Sprintf("%s%x", fou.FoU6LinkPrefix, hash[:4])
+}
+
 // linkExists reports whether a link with the given name exists. Must run in netNS.
 func linkExists(name string) (int, bool, error) {
 	link, err := netlink.LinkByName(name)
+
 	if err == nil {
 		return link.Attrs().Index, true, nil
 	}
@@ -173,12 +185,12 @@ func TestEgressWatcherHook(t *testing.T) {
 			t.Fatalf("hook failed: %v", err)
 		}
 		inNS(t, netNS, func() error {
-			idx, ok, err := linkExists(fou.FouName(gw4))
+			idx, ok, err := linkExists(fouName(gw4))
 			if err != nil {
 				return err
 			}
 			if !ok {
-				return fmt.Errorf("link %s does not exist", fou.FouName(gw4))
+				return fmt.Errorf("link %s does not exist", fouName(gw4))
 			}
 			routes, err := tableRoutes(netlink.FAMILY_V4)
 			if err != nil {
@@ -202,12 +214,12 @@ func TestEgressWatcherHook(t *testing.T) {
 			t.Fatalf("hook with empty networks failed: %v", err)
 		}
 		inNS(t, netNS, func() error {
-			_, ok, err := linkExists(fou.FouName(gw4))
+			_, ok, err := linkExists(fouName(gw4))
 			if err != nil {
 				return err
 			}
 			if ok {
-				return fmt.Errorf("link %s still exists", fou.FouName(gw4))
+				return fmt.Errorf("link %s still exists", fouName(gw4))
 			}
 			routes, err := tableRoutes(netlink.FAMILY_V4)
 			if err != nil {
@@ -228,12 +240,12 @@ func TestEgressWatcherHook(t *testing.T) {
 			t.Fatalf("hook with empty networks failed: %v", err)
 		}
 		inNS(t, netNS, func() error {
-			_, ok, err := linkExists(fou.FouName(gw4))
+			_, ok, err := linkExists(fouName(gw4))
 			if err != nil {
 				return err
 			}
 			if ok {
-				return fmt.Errorf("link %s was created", fou.FouName(gw4))
+				return fmt.Errorf("link %s was created", fouName(gw4))
 			}
 			return nil
 		})
@@ -250,12 +262,12 @@ func TestEgressWatcherHook(t *testing.T) {
 			t.Fatalf("second hook failed: %v", err)
 		}
 		inNS(t, netNS, func() error {
-			idx, ok, err := linkExists(fou.FouName(gw4))
+			idx, ok, err := linkExists(fouName(gw4))
 			if err != nil {
 				return err
 			}
 			if !ok {
-				return fmt.Errorf("link %s does not exist", fou.FouName(gw4))
+				return fmt.Errorf("link %s does not exist", fouName(gw4))
 			}
 			routes, err := tableRoutes(netlink.FAMILY_V4)
 			if err != nil {
@@ -280,12 +292,12 @@ func TestEgressWatcherHook(t *testing.T) {
 		}
 		// Ensure the setup really produced IPv6 routes, so the removal below is meaningful.
 		inNS(t, netNS, func() error {
-			idx6, ok6, err := linkExists(fou.FouName(gw6))
+			idx6, ok6, err := linkExists(fouName(gw6))
 			if err != nil {
 				return err
 			}
 			if !ok6 {
-				return fmt.Errorf("IPv6 link %s was not created", fou.FouName(gw6))
+				return fmt.Errorf("IPv6 link %s was not created", fouName(gw6))
 			}
 			routes6, err := tableRoutes(netlink.FAMILY_V6)
 			if err != nil {
@@ -300,19 +312,19 @@ func TestEgressWatcherHook(t *testing.T) {
 			t.Fatalf("IPv6 hook with empty networks failed: %v", err)
 		}
 		inNS(t, netNS, func() error {
-			_, ok6, err := linkExists(fou.FouName(gw6))
+			_, ok6, err := linkExists(fouName(gw6))
 			if err != nil {
 				return err
 			}
 			if ok6 {
-				return fmt.Errorf("IPv6 link %s still exists", fou.FouName(gw6))
+				return fmt.Errorf("IPv6 link %s still exists", fouName(gw6))
 			}
-			idx4, ok4, err := linkExists(fou.FouName(gw4))
+			idx4, ok4, err := linkExists(fouName(gw4))
 			if err != nil {
 				return err
 			}
 			if !ok4 {
-				return fmt.Errorf("IPv4 link %s was removed", fou.FouName(gw4))
+				return fmt.Errorf("IPv4 link %s was removed", fouName(gw4))
 			}
 			routes, err := tableRoutes(netlink.FAMILY_V4)
 			if err != nil {
