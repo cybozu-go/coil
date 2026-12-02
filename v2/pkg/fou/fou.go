@@ -28,6 +28,7 @@ const (
 
 const fouDummy = "fou-dummy"
 
+// fouName returns the name of the Foo-over-UDP tunnel link for the given address.
 func fouName(addr net.IP) string {
 	if v4 := addr.To4(); v4 != nil {
 		return fmt.Sprintf("%s%x", FoU4LinkPrefix, []byte(v4))
