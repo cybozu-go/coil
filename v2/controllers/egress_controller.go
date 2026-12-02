@@ -62,16 +62,9 @@ func (r *EgressReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
-	log1 := logger.WithValues("clusterrolebinding", constants.CRBEgress)
-	if err := reconcileCRB(ctx, r.Client, log1, constants.CRBEgress); err != nil {
-		log1.Error(err, "failed to reconcile cluster role binding")
-		return ctrl.Result{}, err
-	}
-
-	log2 := logger.WithValues("clusterrolebinding", constants.CRBEgressPSP)
-	if err := reconcileCRB(ctx, r.Client, log2, constants.CRBEgressPSP); err != nil {
-		log2.Error(err, "failed to reconcile cluster role binding",
-			"ClusterRoleBinding", constants.CRBEgressPSP)
+	crbLogger := logger.WithValues("clusterrolebinding", constants.CRBEgress)
+	if err := reconcileCRB(ctx, r.Client, crbLogger); err != nil {
+		crbLogger.Error(err, "failed to reconcile cluster role binding")
 		return ctrl.Result{}, err
 	}
 

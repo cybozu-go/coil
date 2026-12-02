@@ -451,31 +451,6 @@ var _ = Describe("Egress reconciler", func() {
 
 		Expect(saNS).To(HaveKey("default"))
 		Expect(saNS).To(HaveKey("egtest"))
-
-		By("creating psp-coil-egress ClusterRoleBinding")
-		pspCRB := &rbacv1.ClusterRoleBinding{}
-		pspCRB.Name = "psp-coil-egress"
-		pspCRB.RoleRef = crb.RoleRef
-		err = k8sClient.Create(ctx, pspCRB)
-
-		By("checking psp-coil-egress reconciliation result")
-		// this is done by crbReconciler
-		Eventually(func() int {
-			pspCRB = &rbacv1.ClusterRoleBinding{}
-			err = k8sClient.Get(ctx, client.ObjectKey{Name: "psp-coil-egress"}, pspCRB)
-			if err != nil {
-				return 0
-			}
-			return len(pspCRB.Subjects)
-		}).Should(Equal(2))
-
-		saNS = make(map[string]bool)
-		for _, s := range pspCRB.Subjects {
-			saNS[s.Namespace] = true
-		}
-
-		Expect(saNS).To(HaveKey("default"))
-		Expect(saNS).To(HaveKey("egtest"))
 	})
 
 	It("shouldn't remove annotations when reconciling deployments", func() {
