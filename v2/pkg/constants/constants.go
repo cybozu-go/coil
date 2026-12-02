@@ -45,9 +45,6 @@ const (
 
 	// CRBEgress is the name of the ClusterRoleBinding for coil-egress
 	CRBEgress = "coil-egress"
-
-	// CRBEgressPSP is the name of the ClusterRoleBinding for coil-egress PSP.
-	CRBEgressPSP = "psp-coil-egress"
 )
 
 // Environment variables
