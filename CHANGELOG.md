@@ -5,9 +5,20 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
-### Added
+## [2.16.0] - 2026-12-02
 
-- coild: add `--cluster-networks` flag to override the default in-cluster networks (RFC1918 for IPv4, `fc00::/7` for IPv6) excluded from egress NAT, per IP family. This allows clusters using globally routable IPv6 addresses to keep intra-cluster traffic out of the NAT tunnel even when an `Egress` destination such as `::/0` is configured.
+### Added
+- Add an option to exclude networks from egress (#386)
+
+### Changed
+- coild: skip AddressBlock GC and IPAM RBAC in standalone egress mode (#375)
+- Verify source addresses of egress NAT traffic (#388)
+- Support Kubernetes 1.36 (#391)
+- Update dependencies and base images (#389)
+
+### Removed
+- Remove grafana dashboard (#387)
+- Remove dead code for PodSecurityPolicy CRB reconciliation (#392)
 
 ## [2.15.0] - 2026-07-09
 
@@ -444,7 +455,8 @@ The following `coil-controller` related resources are no longer needed, and you 
 Coil version 2 is a complete rewrite of Coil version 1.
 This is the first release candidate with all the planned features implemented.
 
-[Unreleased]: https://github.com/cybozu-go/coil/compare/v2.15.0...HEAD
+[Unreleased]: https://github.com/cybozu-go/coil/compare/v2.16.0...HEAD
+[2.16.0]: https://github.com/cybozu-go/coil/compare/v2.15.0...v2.16.0
 [2.15.0]: https://github.com/cybozu-go/coil/compare/v2.14.2...v2.15.0
 [2.14.2]: https://github.com/cybozu-go/coil/compare/v2.14.1...v2.14.2
 [2.14.1]: https://github.com/cybozu-go/coil/compare/v2.14.0...v2.14.1
