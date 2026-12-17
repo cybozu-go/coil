@@ -35,45 +35,6 @@ func setIPTablesMasqRules(family int, iface string, ip net.IP) error {
 	return nil
 }
 
-// setIPTablesPeerSrcRule drops packets from the FoU tunnel link of a client
-// unless their source address is the client's address.  This prevents
-// clients from spoofing the source address of the tunneled packets.
-// The rule is set in both FORWARD and INPUT chains to cover packets
-// forwarded by and delivered to the egress Pod.
-func setIPTablesPeerSrcRule(family int, linkName string, ip net.IP) error {
-	ipt, err := newIPTables(family)
-	if err != nil {
-		return err
-	}
-
-	spec := peerSrcRuleSpec(linkName, ip)
-	for _, chain := range []string{filterChain, inputChain} {
-		if err := ipt.AppendUnique(filterTable, chain, spec...); err != nil {
-			return fmt.Errorf("failed to append %q rule in chain %q - %q: %w", filterTable, chain, spec, err)
-		}
-	}
-	return nil
-}
-
-func removeIPTablesPeerSrcRule(family int, linkName string, ip net.IP) error {
-	ipt, err := newIPTables(family)
-	if err != nil {
-		return err
-	}
-
-	spec := peerSrcRuleSpec(linkName, ip)
-	for _, chain := range []string{filterChain, inputChain} {
-		if err := ipt.DeleteIfExists(filterTable, chain, spec...); err != nil {
-			return fmt.Errorf("failed to delete %q rule in chain %q - %q: %w", filterTable, chain, spec, err)
-		}
-	}
-	return nil
-}
-
-func peerSrcRuleSpec(linkName string, ip net.IP) []string {
-	return []string{"-i", linkName, "!", "-s", netlink.NewIPNet(ip).String(), "-m", "comment", "--comment", RuleTagPeerSrcPrefix + linkName, "-j", "DROP"}
-}
-
 // setIPTablesFlowBasedDevNewDropRule drops new flows from the flow based
 // tunnel device of NAT clients, both forwarded ones and ones destined to
 // the client itself.
