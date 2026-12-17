@@ -83,11 +83,11 @@ func (n *NatServer) AddClient(ip net.IP, link netlink.Link) error {
 		family = netlink.FAMILY_V6
 	}
 
-	// Set up the source address verification before the link gets up
-	// so that no unverified packets from the link are forwarded or delivered.
+	// Register the client to the source address verification before the link
+	// gets up so that no valid packets from the client are dropped.
 	// This is idempotent and done even if the route already exists, e.g.
 	// when coil-egress restarts.
-	if err := n.setPeerSrcRule(family, link.Attrs().Name, ip); err != nil {
+	if err := addPeerSrc(family, link.Attrs().Name, ip); err != nil {
 		return err
 	}
 	n.clients[ip.String()] = link.Attrs().Name
@@ -138,7 +138,7 @@ func (n *NatServer) DelClient(ip net.IP) error {
 		family = netlink.FAMILY_V6
 	}
 
-	if err := n.removePeerSrcRule(family, linkName, ip); err != nil {
+	if err := removePeerSrc(family, linkName, ip); err != nil {
 		return err
 	}
 	delete(n.clients, ip.String())
@@ -156,29 +156,19 @@ func (n *NatServer) GetClients() map[string]struct{} {
 	return clients
 }
 
-func (n *NatServer) setPeerSrcRule(family int, linkName string, ip net.IP) error {
-	switch n.backend {
-	case constants.EgressBackendIPTables:
-		return setIPTablesPeerSrcRule(family, linkName, ip)
-	case constants.EgressBackendNFTables:
-		return setNFTablesPeerSrcRule(family, linkName, ip)
-	default:
-		return fmt.Errorf("invalid nat backend: %s", n.backend)
-	}
-}
-
-func (n *NatServer) removePeerSrcRule(family int, linkName string, ip net.IP) error {
-	switch n.backend {
-	case constants.EgressBackendIPTables:
-		return removeIPTablesPeerSrcRule(family, linkName, ip)
-	case constants.EgressBackendNFTables:
-		return removeNFTablesPeerSrcRule(family, linkName)
-	default:
-		return fmt.Errorf("invalid nat backend: %s", n.backend)
-	}
-}
-
 func (n *NatServer) init() error {
+	// Do this before the early return below to cover restarts of coil-egress.
+	if n.ipv4 != nil {
+		if err := setupPeerSrcVerification(netlink.FAMILY_V4); err != nil {
+			return fmt.Errorf("failed to set up IPv4 source address verification: %w", err)
+		}
+	}
+	if n.ipv6 != nil {
+		if err := setupPeerSrcVerification(netlink.FAMILY_V6); err != nil {
+			return fmt.Errorf("failed to set up IPv6 source address verification: %w", err)
+		}
+	}
+
 	l, err := netlink.LinkByName(linkName)
 	if !errors.As(err, new(netlink.LinkNotFoundError)) {
 		return err
