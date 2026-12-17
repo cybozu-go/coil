@@ -331,6 +331,12 @@ deliver reply packets to another Pod.
 The number of dropped packets is exported as
 `coil_egress_nftables_peer_src_dropped_packets_total` metrics.
 
+The IP addresses of client Pods are kept in an nftables set, so the cost to
+verify a packet does not depend on the number of clients.  nftables is used for
+this verification even if the backend for NAT rules is iptables.  The rules and
+the registered clients can be shown by running `nft list table ip coil-egress`
+or `nft list table ip6 coil-egress` in the NAT server Pod.
+
 If a client Pod forwards traffic of nested network namespaces or containers
 through Egress, the traffic must be SNATed to the Pod IP address before it
 leaves the Pod.  Docker's default masquerade rule does this, so containers

@@ -3,6 +3,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,9 +15,11 @@ import (
 	"github.com/containernetworking/plugins/pkg/testutils"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/cybozu-go/coil/v2/pkg/constants"
 	"github.com/cybozu-go/coil/v2/pkg/fou"
+	"github.com/cybozu-go/coil/v2/pkg/metrics"
 	"github.com/cybozu-go/coil/v2/pkg/nat/netfilter"
 )
 
@@ -53,6 +56,10 @@ var (
 	// Additional client addresses that are not registered to the egress
 	rogueIPv4 = net.ParseIP("10.1.1.99")
 	rogueIPv6 = net.ParseIP("fd01::199")
+
+	// Addresses of another client that is registered to the egress
+	otherClientIPv4 = net.ParseIP("10.1.1.3")
+	otherClientIPv6 = net.ParseIP("fd01::103")
 )
 
 var _ = Describe("NAT", func() {
@@ -102,6 +109,11 @@ var _ = Describe("NAT", func() {
 			It("should drop traffic with a spoofed source address", func() {
 				testNAT(clientNS, egressNS, targetNS, backend, false)
 				testSpoofedSource(clientNS, backend)
+			})
+
+			It("should drop traffic with the source address of another client", func() {
+				testNAT(clientNS, egressNS, targetNS, backend, false)
+				testSpoofedClientSource(clientNS, egressNS, backend)
 			})
 
 			It("should drop traffic from unregistered peers", func() {
@@ -241,6 +253,90 @@ func testSpoofedSource(clientNS ns.NetNS, backend string) {
 		return nil
 	})
 	Expect(err).NotTo(HaveOccurred())
+}
+
+// testSpoofedClientSource sends packets through the FoU tunnel of a client with
+// the source address of another registered client.  The egress must drop them
+// because the address does not belong to the client of the tunnel.
+func testSpoofedClientSource(clientNS, egressNS ns.NetNS, backend string) {
+	var collector metrics.Collector
+	err := egressNS.Do(func(ns.NetNS) error {
+		// Initialize the tunnel and the NAT server again as coil-egress does
+		// when it restarts.  This must not affect the existing client.
+		ft := fou.NewServerFoUTunnel(fouPort, egressEth0IPv4, egressEth0IPv6, nil)
+		if err := ft.Init(); err != nil {
+			return fmt.Errorf("ft.Init on egress failed: %w", err)
+		}
+		n, err := netfilter.NewNatServer("eth1", egressEth0IPv4, egressEth0IPv6, backend)
+		if err != nil {
+			return fmt.Errorf("netfilter.NewNatServer failed: %w", err)
+		}
+
+		for _, ip := range []net.IP{otherClientIPv4, otherClientIPv6} {
+			link, err := ft.AddPeer(ip, true)
+			if err != nil {
+				return fmt.Errorf("ft.AddPeer failed for %s: %w", ip, err)
+			}
+			if err := n.AddClient(ip, link); err != nil {
+				return fmt.Errorf("n.AddClient failed for %s: %w", ip, err)
+			}
+		}
+
+		collector, err = metrics.NewEgressCollector("ns", "pod", "egress", []string{constants.FamilyIPv4, constants.FamilyIPv6})
+		return err
+	})
+	Expect(err).NotTo(HaveOccurred())
+
+	_ = clientNS.Do(func(ns.NetNS) error {
+		runCmd("ip", "addr", "add", otherClientIPv4.String()+"/32", "dev", "eth0")
+		runCmd("ip", "-6", "addr", "add", otherClientIPv6.String()+"/128", "dev", "eth0", "nodad")
+		return nil
+	})
+
+	// getDropped returns the number of packets dropped by the verification.
+	getDropped := func(protocol string) float64 {
+		err := egressNS.Do(func(ns.NetNS) error {
+			return collector.Update(context.Background())
+		})
+		Expect(err).NotTo(HaveOccurred())
+		return testutil.ToFloat64(metrics.NfTablePeerSrcDroppedPackets.WithLabelValues("ns", "pod", "egress", protocol))
+	}
+
+	for _, tt := range []struct {
+		protocol  string
+		client    net.IP
+		other     net.IP
+		targetURL string
+		egress    net.IP
+	}{
+		{constants.FamilyIPv4, clientIPv4, otherClientIPv4, fmt.Sprintf("http://%s", targetIPv4), egressEth1IPv4},
+		{constants.FamilyIPv6, clientIPv6, otherClientIPv6, fmt.Sprintf("http://[%s]", targetIPv6), egressEth1IPv6},
+	} {
+		// Valid packets are not dropped.
+		err := clientNS.Do(func(ns.NetNS) error {
+			return expectPing(tt.client, tt.egress, true, backend)
+		})
+		Expect(err).NotTo(HaveOccurred())
+		before := getDropped(tt.protocol)
+		Expect(before).To(BeZero())
+
+		// Check the counter as well because spoofed traffic may fail without
+		// the verification; returning packets go to the other client.
+		By("forwarding spoofed packets of " + tt.protocol)
+		err = clientNS.Do(func(ns.NetNS) error {
+			return expectCurlFailure(tt.other, tt.targetURL, backend)
+		})
+		Expect(err).NotTo(HaveOccurred())
+		forwarded := getDropped(tt.protocol)
+		Expect(forwarded).To(BeNumerically(">", before))
+
+		By("delivering spoofed packets of " + tt.protocol + " to the egress")
+		err = clientNS.Do(func(ns.NetNS) error {
+			return expectPing(tt.other, tt.egress, false, backend)
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getDropped(tt.protocol)).To(BeNumerically(">", forwarded))
+	}
 }
 
 // testUnregisteredPeer sends FoU packets to the egress from an address
