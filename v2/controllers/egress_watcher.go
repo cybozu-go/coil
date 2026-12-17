@@ -273,10 +273,6 @@ func (r *EgressWatcher) hook(gwn gwNets, log *logr.Logger) func(ipv4, ipv6 net.I
 			return fmt.Errorf("natClient hasn't been initialized: %w", err)
 		}
 
-		if err := cl.EnsureFlowBasedDevRules(); err != nil {
-			return err
-		}
-
 		if err := cl.SyncInClusterRules(); err != nil {
 			return fmt.Errorf("natClient was unable to sync in-cluster rules: %w", err)
 		}
