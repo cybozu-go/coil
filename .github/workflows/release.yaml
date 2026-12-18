@@ -1,19 +1,52 @@
 name: Release
+# Releases Coil when a change to TAG is merged into main. The version comes only from TAG; the vX.Y.Z git tag
+# is created by the GitHub release for reference and is never read here.
+#
+# The image is signed with cosign (keyless), and its signature is verified against this workflow on
+# refs/heads/main, so do not add other triggers (tags, workflow_dispatch) to it.
 on:
   push:
-    tags:
-    - 'v*'
+    branches:
+      - main
+    paths:
+      - TAG
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 defaults:
   run:
     working-directory: v2
+    shell: bash # -eo pipefail
 env:
   go-version: "1.27.3"
   cache-version: 1
+  IMAGE: ghcr.io/cybozu-go/coil
+  CERTIFICATE_IDENTITY: https://github.com/cybozu-go/coil/.github/workflows/release.yaml@refs/heads/main
 jobs:
+  check:
+    name: Check whether to release
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      release: ${{ steps.check.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.go-version }}
+          cache: false
+      - name: Check whether to release
+        id: check
+        # release=false if the image of TAG is already published: a published tag is never pushed again.
+        run: go run ./hack/release-check "${IMAGE}" "$(cat ../TAG)" >> "${GITHUB_OUTPUT}"
   image:
     name: Push container image
+    needs: check
+    if: needs.check.outputs.release == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -21,6 +54,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ env.go-version }}
@@ -55,34 +90,41 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Set Tag
-        id: set-tag
-        run: echo "RELEASE_TAG=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT # Remove "v" prefix.
       - name: Build and push
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./v2
           platforms: linux/amd64,linux/arm64/v8
           push: true
-          tags: ghcr.io/cybozu-go/coil:${{ steps.set-tag.outputs.RELEASE_TAG }}
+          tags: ${{ env.IMAGE }}:${{ needs.check.outputs.version }}
           build-args: |
             GOPROXY=${{ env.GOPROXY }}
           secret-files: |
             netrc=${{ env.NETRC_PATH }}
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Sign the image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+          cosign verify "${IMAGE}@${DIGEST}" \
+            --certificate-identity "${CERTIFICATE_IDENTITY}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
   release:
     name: Release on GitHub
-    needs: image
+    needs: [check, image]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Create release
+        # Creates the vX.Y.Z tag on the released commit.
+        working-directory: .
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: v${{ needs.check.outputs.version }}
         run: |
-          VERSION=${GITHUB_REF#refs/tags/} # Don't remove "v" prefix.
-          if echo ${VERSION} | grep -q -e '-'; then PRERELEASE_FLAG=-p; fi
-          gh release create $VERSION $PRERELEASE_FLAG \
-            -t "Release $VERSION"  \
-            -n "See [CHANGELOG.md](./CHANGELOG.md) for details."
+          gh release create "${VERSION}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
+            --title "Release ${VERSION}" \
+            --notes "See [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${VERSION}/CHANGELOG.md) for details."
