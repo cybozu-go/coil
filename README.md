@@ -109,11 +109,19 @@ Steps for updating dependencies and supported Kubernetes versions are described 
 
 See [coil-migrator.md](https://github.com/cybozu-go/coil/blob/v2.0.11/docs/coil-migrator.md)
 
+## Contributing
+
+**This repository does not accept pull requests from outside contributors for security reasons.**
+
+Bug reports, feature requests, and questions are still welcome.
+Please open an [issue][issues] instead.
+
 ## License
 
 Coil is licensed under the Apache License, Version 2.0.
 
 [releases]: https://github.com/cybozu-go/coil/releases
+[issues]: https://github.com/cybozu-go/coil/issues
 [CNI]: https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/
 [BIRD]: https://bird.network.cz/
 [LoadBalancer]: https://kubernetes.io/docs/concepts/services-networking/service/#loadbalancer
