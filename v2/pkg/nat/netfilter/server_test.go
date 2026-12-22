@@ -492,6 +492,10 @@ func TestNat_PeerSrcRule(t *testing.T) {
 					links[c.linkName] = l
 				}
 
+				before, err := countNFTablesRules()
+				if err != nil {
+					return err
+				}
 				// to check idempotency, call AddClient twice
 				for i := 0; i < 2; i++ {
 					for _, c := range clients {
@@ -500,8 +504,16 @@ func TestNat_PeerSrcRule(t *testing.T) {
 						}
 					}
 				}
+				// rules for each client would exhaust CPU with many clients
+				after, err := countNFTablesRules()
+				if err != nil {
+					return err
+				}
+				if before != after {
+					return fmt.Errorf("the number of rules changed by adding clients: %d -> %d", before, after)
+				}
 				for _, c := range clients {
-					if err := expectPeerSrcRules(backend, c.family, c.linkName, c.ip, 1); err != nil {
+					if err := expectPeerSrc(c.family, peerSrcElements(c.linkName, c.ip)...); err != nil {
 						return err
 					}
 					// the metrics collector finds the rule for invalid packets by its tag
@@ -510,19 +522,35 @@ func TestNat_PeerSrcRule(t *testing.T) {
 					}
 				}
 
-				// AddClient restores the rule even if the route already exists
-				c := clients[0]
-				if err := removePeerSrcRule(backend, c.family, c.linkName, c.ip); err != nil {
-					return err
+				// NewNatServer called again, e.g. when coil-egress restarts,
+				// keeps the registered clients and does not duplicate the rules
+				n, err = NewNatServer("lo", ipv4, ipv6, backend)
+				if err != nil {
+					return fmt.Errorf("NewNatServer() error = %w", err)
 				}
-				if err := expectPeerSrcRules(backend, c.family, c.linkName, c.ip, 0); err != nil {
-					return err
+				for _, c := range clients {
+					if err := expectPeerSrc(c.family, peerSrcElements(c.linkName, c.ip)...); err != nil {
+						return err
+					}
 				}
-				if err := n.AddClient(c.ip, links[c.linkName]); err != nil {
-					return fmt.Errorf("failed to call AddClient for %s: %w", c.ip, err)
-				}
-				if err := expectPeerSrcRules(backend, c.family, c.linkName, c.ip, 1); err != nil {
-					return err
+
+				// AddClient restores the element even if the route already exists
+				for _, c := range clients {
+					// to check idempotency, call removePeerSrc twice
+					for range 2 {
+						if err := removePeerSrc(c.family, c.linkName, c.ip); err != nil {
+							return err
+						}
+					}
+					if err := expectPeerSrc(c.family); err != nil {
+						return err
+					}
+					if err := n.AddClient(c.ip, links[c.linkName]); err != nil {
+						return fmt.Errorf("failed to call AddClient for %s: %w", c.ip, err)
+					}
+					if err := expectPeerSrc(c.family, peerSrcElements(c.linkName, c.ip)...); err != nil {
+						return err
+					}
 				}
 
 				// to check idempotency, call DelClient twice
@@ -534,7 +562,7 @@ func TestNat_PeerSrcRule(t *testing.T) {
 					}
 				}
 				for _, c := range clients {
-					if err := expectPeerSrcRules(backend, c.family, c.linkName, c.ip, 0); err != nil {
+					if err := expectPeerSrc(c.family); err != nil {
 						return err
 					}
 				}
@@ -549,67 +577,68 @@ func TestNat_PeerSrcRule(t *testing.T) {
 	}
 }
 
-func removePeerSrcRule(backend string, family int, linkName string, ip net.IP) error {
-	switch backend {
-	case constants.EgressBackendIPTables:
-		return removeIPTablesPeerSrcRule(family, linkName, ip)
-	default:
-		return removeNFTablesPeerSrcRule(family, linkName)
+// expectPeerSrc checks that the rules for the source address verification are
+// set up and that exactly the given elements are registered.
+func expectPeerSrc(family int, want ...nftables.SetElement) error {
+	conn, err := nftables.New()
+	if err != nil {
+		return err
 	}
-}
-
-func expectPeerSrcRules(backend string, family int, linkName string, ip net.IP, want int) error {
-	chains := []struct {
-		name string
-		nft  func(nftables.TableFamily) *nftables.Chain
-	}{
-		{filterChain, nftFilterForwardChain},
-		{inputChain, nftFilterInputChain},
+	set, err := newPeerSrcSet(family)
+	if err != nil {
+		return err
 	}
 
-	for _, chain := range chains {
-		var got int
-		switch backend {
-		case constants.EgressBackendIPTables:
-			ipt, err := newIPTables(family)
-			if err != nil {
-				return err
-			}
-			rules, err := ipt.List(filterTable, chain.name)
-			if err != nil {
-				return err
-			}
-			for _, r := range rules {
-				if strings.Contains(r, "-i "+linkName+" ") {
-					got++
-				}
-			}
-			if want > 0 {
-				exist, err := ipt.Exists(filterTable, chain.name, peerSrcRuleSpec(linkName, ip)...)
-				if err != nil {
-					return err
-				}
-				if !exist {
-					return fmt.Errorf("peer source rule for %s not found in %s: %v", linkName, chain.name, rules)
-				}
-			}
-		default:
-			rules, err := listNFTablesFilterRules(family, chain.nft)
-			if err != nil {
-				return err
-			}
-			for _, r := range rules {
-				if string(r.UserData) == RuleTagPeerSrcPrefix+linkName {
-					got++
-				}
-			}
+	for _, chain := range []string{PeerSrcForwardChain, PeerSrcInputChain} {
+		rules, err := conn.GetRules(set.Table, &nftables.Chain{Name: chain, Table: set.Table})
+		if err != nil {
+			return fmt.Errorf("failed to get rules in chain %s: %w", chain, err)
 		}
+		if len(rules) != 1 || string(rules[0].UserData) != RuleTagPeerSrc {
+			return fmt.Errorf("unexpected rules in chain %s: %v", chain, rules)
+		}
+	}
 
-		if got != want {
-			return fmt.Errorf("unexpected number of peer source rules for %s in %s: got %d, want %d", linkName, chain.name, got, want)
+	got, err := conn.GetSetElements(set)
+	if err != nil {
+		return fmt.Errorf("failed to get elements of set %s: %w", set.Name, err)
+	}
+	keys := make(map[string]struct{}, len(got))
+	for _, e := range got {
+		keys[string(e.Key)] = struct{}{}
+	}
+	if len(keys) != len(want) {
+		return fmt.Errorf("unexpected number of elements in set %s: got %d, want %d", set.Name, len(keys), len(want))
+	}
+	for _, e := range want {
+		if _, ok := keys[string(e.Key)]; !ok {
+			return fmt.Errorf("element %q not found in set %s", e.Key, set.Name)
 		}
 	}
 	return nil
+}
+
+// countNFTablesRules returns the number of all the rules in the network
+// namespace, including the ones set by iptables-nft.
+func countNFTablesRules() (int, error) {
+	conn, err := nftables.New()
+	if err != nil {
+		return 0, err
+	}
+	chains, err := conn.ListChains()
+	if err != nil {
+		return 0, err
+	}
+
+	var count int
+	for _, c := range chains {
+		rules, err := conn.GetRules(c.Table, c)
+		if err != nil {
+			return 0, fmt.Errorf("failed to get rules in chain %s of table %s: %w", c.Name, c.Table.Name, err)
+		}
+		count += len(rules)
+	}
+	return count, nil
 }
 
 func expectInvalidRuleTagged(backend string, family int) error {

@@ -30,8 +30,8 @@ const (
 // for nftables and as comments for iptables, and are used by the metrics
 // collector to find the rules.
 const (
-	RuleTagInvalidDrop   = "coil-invalid-drop"
-	RuleTagPeerSrcPrefix = "coil-peer-src-"
+	RuleTagInvalidDrop = "coil-invalid-drop"
+	RuleTagPeerSrc     = "coil-peer-src"
 )
 
 func setNFTablesMasqRules(family int, iface string, ip net.IP) (err error) {
@@ -169,121 +169,6 @@ func setNFTablesMasqRules(family int, iface string, ip net.IP) (err error) {
 		},
 	}
 	conn.AddRule(dropRule)
-
-	if err := conn.Flush(); err != nil {
-		return fmt.Errorf("failed to flush nftables rules: %w", err)
-	}
-	return nil
-}
-
-// setNFTablesPeerSrcRule drops packets from the FoU tunnel link of a client
-// unless their source address is the client's address.  This prevents
-// clients from spoofing the source address of the tunneled packets.
-// The rule is set in both FORWARD and INPUT chains to cover packets
-// forwarded by and delivered to the egress Pod.
-func setNFTablesPeerSrcRule(family int, linkName string, ip net.IP) error {
-	conn, err := nftables.New()
-	if err != nil {
-		return fmt.Errorf("failed to create nftables connection: %w", err)
-	}
-
-	nf, err := netlinkToNFTablesFamily(family)
-	if err != nil {
-		return err
-	}
-
-	var offset, length uint32
-	var ipData []byte
-	switch nf {
-	case nftables.TableFamilyIPv4:
-		offset = ipv4SrcOffset
-		length = ipv4SrcLen
-		ipData = ip.To4()
-	case nftables.TableFamilyIPv6:
-		offset = ipv6SrcOffset
-		length = ipv6SrcLen
-		ipData = ip.To16()
-	}
-
-	forward := nftFilterForwardChain(nf)
-	input := nftFilterInputChain(nf)
-	conn.AddTable(forward.Table)
-
-	for _, c := range []*nftables.Chain{forward, input} {
-		conn.AddChain(c)
-
-		// ex. nft add rule ip filter FORWARD iifname "fou4_0a000001" ip saddr != 10.0.0.1 counter drop
-		rule := &nftables.Rule{
-			Table:    c.Table,
-			Chain:    c,
-			UserData: []byte(RuleTagPeerSrcPrefix + linkName),
-			Exprs: []expr.Any{
-				&expr.Meta{
-					Key:      expr.MetaKeyIIFNAME,
-					Register: nftRegister,
-				},
-				&expr.Cmp{
-					Op:       expr.CmpOpEq,
-					Register: nftRegister,
-					Data:     []byte(linkName + "\x00"),
-				},
-				&expr.Payload{
-					DestRegister: nftRegister,
-					Base:         expr.PayloadBaseNetworkHeader,
-					Offset:       offset,
-					Len:          length,
-				},
-				&expr.Cmp{
-					Op:       expr.CmpOpNeq,
-					Register: nftRegister,
-					Data:     ipData,
-				},
-				&expr.Counter{},
-				&expr.Verdict{
-					Kind: expr.VerdictDrop,
-				},
-			},
-		}
-
-		addNFTablesRuleIfNotExists(conn, rule)
-	}
-
-	if err := conn.Flush(); err != nil {
-		return fmt.Errorf("failed to flush nftables rules: %w", err)
-	}
-	return nil
-}
-
-func removeNFTablesPeerSrcRule(family int, linkName string) error {
-	conn, err := nftables.New()
-	if err != nil {
-		return fmt.Errorf("failed to create nftables connection: %w", err)
-	}
-
-	nf, err := netlinkToNFTablesFamily(family)
-	if err != nil {
-		return err
-	}
-
-	forward := nftFilterForwardChain(nf)
-	input := nftFilterInputChain(nf)
-
-	id := []byte(RuleTagPeerSrcPrefix + linkName)
-	for _, c := range []*nftables.Chain{forward, input} {
-		rs, err := conn.GetRules(c.Table, c)
-		if err != nil {
-			return fmt.Errorf("failed to get rules in chain %s: %w", c.Name, err)
-		}
-
-		for _, r := range rs {
-			if !bytes.Equal(r.UserData, id) {
-				continue
-			}
-			if err := conn.DelRule(r); err != nil {
-				return fmt.Errorf("failed to delete peer source rule for %s in chain %s: %w", linkName, c.Name, err)
-			}
-		}
-	}
 
 	if err := conn.Flush(); err != nil {
 		return fmt.Errorf("failed to flush nftables rules: %w", err)
