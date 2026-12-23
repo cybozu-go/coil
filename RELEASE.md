@@ -85,7 +85,8 @@ cannot tell, the workflow fails. The release builds and pushes the container ima
 If a release job fails, "Re-run failed jobs" runs it again with the earlier check, so it pushes the same
 version again. "Re-run all jobs" checks again and skips a version that was already pushed.
 
-You can check the signature of an image with:
+You can check the signature of an image with cosign v3 or later, without logging in.
+cosign v2 does not find signatures made by cosign v3, which the release workflow uses:
 
 ```console
 $ cosign verify ghcr.io/cybozu-go/coil:$VERSION \

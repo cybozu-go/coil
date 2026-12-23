@@ -15,6 +15,8 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
+  # Keep every pending release: without queue, a new run cancels the one already pending.
+  queue: max
 defaults:
   run:
     working-directory: v2
@@ -121,6 +123,23 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check the release tag
+        # gh release create ignores --target when the tag already exists, so a tag pushed by hand must not
+        # make the release point to another commit.
+        working-directory: .
+        env:
+          TAG_NAME: v${{ needs.check.outputs.version }}
+        run: |
+          refs=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${TAG_NAME}" "refs/tags/${TAG_NAME}^{}")
+          # An annotated tag is listed with its commit as <tag>^{}.
+          commit=$(awk '$2 ~ /\^\{\}$/ { print $1 }' <<<"${refs}")
+          if [ -z "${commit}" ]; then
+            commit=$(awk '{ print $1 }' <<<"${refs}")
+          fi
+          if [ -n "${commit}" ] && [ "${commit}" != "${GITHUB_SHA}" ]; then
+            echo "::error::the tag ${TAG_NAME} already exists at ${commit}, not at ${GITHUB_SHA}"
+            exit 1
+          fi
       - name: Create release
         # Creates the vX.Y.Z tag on the released commit.
         working-directory: .
